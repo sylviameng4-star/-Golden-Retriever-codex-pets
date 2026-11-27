@@ -1,2 +1,82 @@
-# -Golden-Retriever-codex-pets
-A native macOS golden retriever desktop companion with to-dos, calendar sync, local weather, Codex task status and Chrome Outlook summaries.
+# 毛毛 Maomao
+
+**一只安静陪你工作的 macOS 小金毛桌宠。**
+
+摇尾巴、敲键盘、叼信、喂食和摸摸，它都乐意。待办、天气、日历和 Codex 的进度也被它收在桌角——工作有个小家伙在旁边，总归轻松一点。
+
+<img src="Resources/idle-0.png" alt="毛毛" width="200">
+
+毛毛目前是**源码预览版**：可以从源码直接构建运行；带 Developer ID 签名和公证的安装包还在准备，暂时没有对外下载。
+
+## 它会做什么
+
+- **陪你待着**：悬浮在桌面角落，摇尾巴、敲键盘、叼信各有姿态；喂粮和抚摸能让它更精神，能量低了也照样干活。
+- **记今日计划**：写下待办，勾掉一件就庆祝一下；没做完的事第二天还在，不用重抄。
+- **连 Mac 日历**：在「今日任务」里点一下就能连接，日程和待办双向同步。
+- **中午提醒**：12:00 看一眼本机天气，顺带提醒你今天还剩哪些事。
+- **盯 Codex 进度**：读取本机 Codex 状态，任务完成时会自动弹出进度卡片，最近三条完成记录也翻得到；文件事件驱动，不挂后台轮询。
+- **叼回重点邮件**：18:00 把「重点」收件箱摘成一封摘要，点标题用 Chrome 打开网页版原文。
+- **开发模式**：菜单栏「毛毛 → 开发」里可以调布局、保存或取消、导入导出配置。
+
+## 开始之前
+
+- **系统**：macOS 15 或更新。目前只有 macOS 版本。
+- **天气**：在 Apple 天气里添加你的城市（中文界面、摄氏度），再从毛毛的天气授权入口给一次辅助功能权限。
+- **日历**：在「今日任务」页主动连接，授权后才会同步。
+- **Codex 进度**：装好你自己的 Codex 桌面应用，毛毛只读本机状态数据，不写回你的 Codex。
+- **邮件摘要**：Chrome 登录你的 Outlook 网页版，再用自己的 Codex 建一个每日 18:00 的自动任务，下面会带你走一遍。
+
+桌宠和手动待办无需登录。日历同步需要你的授权，云端日历和天气的数据更新由对应服务负责；Codex 进度和邮件摘要需要你自己的 Codex 账户。没装 Codex，桌宠、待办和日历照样能用。邮件摘要由你自己电脑上的 Codex 任务读取网页、写好结论，再用你自己的 Codex 额度；毛毛本身没有云端 AI，也没有内置邮箱服务。
+
+## 从源码运行
+
+需要 macOS 15+、Xcode Command Line Tools（或 Xcode）、Python 3.9+（推荐 3.13）。`mail-prompt.py` 用到 zoneinfo，所以 Python 不能低于 3.9。
+
+1. 下载本仓库的源代码并解压，或者用 Git 克隆。
+2. 在仓库根目录执行：
+
+```sh
+xcode-select --install
+python3 scripts/check-public.py
+python3 scripts/build.py --arch arm64
+open dist/毛毛.app
+```
+
+Intel Mac 把 `arm64` 换成 `x86_64`。这样构建出来的是本机开发版：没有 Developer ID 签名和公证，适合自己编译验证；GitHub Actions 产出的也是同样性质的开发构建。正式分发的流程见 [发布说明](docs/RELEASE.md)。
+
+首次打开会请你填写天气城市、IANA 时区和可选的邮箱，之后从菜单栏「毛毛 → 使用设置…」修改。城市名和天气应用里显示的写法保持一致，时区改完重启一下毛毛。日历在「今日任务」页连接，辅助功能权限从天气的授权入口进入系统设置；权限可以随时拒绝，对应功能会显示未连接。
+
+## 让毛毛帮你收邮件
+
+运行 `python3 scripts/mail-prompt.py`，按提示填自己的邮箱和时区。脚本会在本机 Application Support 里生成一份私人提示词，把它粘进你 Codex 里那个每日 18:00 的自动任务即可，完整步骤见 [安装和首次使用](docs/SETUP.md)。摘要里的邮件标题会用 Chrome 打开 Outlook 网页版原文，不会唤起桌面 Outlook。
+
+## 数据与隐私
+
+毛毛会把东西都留在你自己的 Mac 上：
+
+- 待办、摘要、日历标识、布局配置在 `~/Library/Application Support/Maomao/Data/`；偏好设置归 `io.maomao.companion`，不会写进安装目录。
+- 仓库里只有代码和角色素材：你找不到作者的邮箱、邮件摘要、待办、日历标识、Codex 聊天记录、权限数据库或签名私钥。
+- 邮件、日历、天气和 Codex 这几处要读系统或本地数据，因此需要相应权限；不想给就拒绝，对应功能会显示未连接，其余部分照常使用。
+- 邮件摘要会经过你自己的 Codex 账户，也受 Chrome 和 Outlook 各自的数据规则约束。
+
+更多细节见 [隐私说明](PRIVACY.md)。
+
+## 还有几件小事
+
+- 邮件的定时任务由 Codex 负责触发。毛毛退出、电脑睡眠或关机时，它不会替你补跑。
+- 邮件、日历、天气和 Codex 适配都依赖各自的界面或本地数据格式，版本一升级可能要跟着调整；先看看 [版本说明](CHANGELOG.md)。
+- 界面和提示目前以简体中文适配最完整，其他语言还没有测试。
+- 反馈问题时欢迎把日志贴上来，记得先把真实邮件、日历和 Codex 内容删干净。
+
+## 开发与反馈
+
+源码是 Swift + AppKit/SwiftUI，动画用本地 PNG 和缓存帧，日历走 EventKit。没有第三方运行时依赖，也没有内置追踪、广告或远端日志上传。
+
+- [架构](docs/ARCHITECTURE.md)
+- [安装与设置](docs/SETUP.md)
+- [构建与正式签名公证](docs/RELEASE.md)
+- [版本说明](CHANGELOG.md)
+- [贡献说明](CONTRIBUTING.md)
+- [素材来源](ASSETS.md)
+
+代码按 [MIT](LICENSE) 提供。

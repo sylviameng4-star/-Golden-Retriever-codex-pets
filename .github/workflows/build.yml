@@ -1,0 +1,29 @@
+name: Build and privacy checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-15
+    strategy:
+      matrix:
+        arch: [arm64, x86_64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - run: python3 scripts/check-public.py
+      - run: python3 scripts/build.py --arch ${{ matrix.arch }}
+      - name: Run native architecture smoke tests
+        run: |
+          if [ "$(uname -m)" = "${{ matrix.arch }}" ]; then
+            dist/毛毛.app/Contents/MacOS/Maomao --self-test
+          fi
+      - run: python3 scripts/package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Maomao-development-${{ matrix.arch }}
+          path: |
+            dist/Maomao-macOS.zip
+            dist/SHA256SUMS
