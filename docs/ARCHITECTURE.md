@@ -8,6 +8,7 @@ AppKit悬浮NSPanel → SwiftUI卡片/角色 → Model本地状态。
 - LocalDaily：本机天气辅助功能读取、本地穿衣建议。
 - WebMail：邮件详情URL校验、显式Chrome跳转、邮件更新气泡；不包含网页爬取或认证代码。
 - 独立Codex自动任务 → Chrome实际邮件正文与详情URL → 原子写入mail.json → 文件事件驱动刷新；模板在docs中，用户自行配置。
+- ManualRefresh / TodoEditing：手动邮件请求状态、超时处理和任务编辑覆盖。
 - EnergyLedger / PetInteraction：清醒陪伴时间记账、每日恢复、喂食/抚摸奖励。
 - CompanionMotion / TailMotion / KeyboardMotion：连续尾部变形和缓存动作帧。
 - LayoutConfig / LayoutDebugPanel：独立布局调试、真实状态隔离、持久化。

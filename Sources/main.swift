@@ -13,7 +13,7 @@ struct Todo: Codable, Identifiable, Equatable { var id: String; var title: Strin
     }
 }
 struct MailItem: Codable, Identifiable { var id:String; var time:String; var title:String; var summary:String; var subject:String; var url:String? = nil; var date:String? = nil }
-struct Brief: Codable { var updatedAt: String; var title: String; var body: String; var tasks: [Todo]?; var messages:[MailItem]? = nil; var status:String? = nil }
+struct Brief: Codable { var updatedAt: String; var title: String; var body: String; var tasks: [Todo]?; var messages:[MailItem]? = nil; var status:String? = nil; var windowEnd:String? = nil }
 struct DailyMessage: Codable { var date: String; var text: String }
 struct WeatherBrief: Codable { var minimum: Int? = nil; var maximum: Int? = nil; var summary: String?; var advice: String?; var updatedAt: String; var observation: String; var clothing: String; var umbrella: String; var sunscreen: String }
 
@@ -71,7 +71,8 @@ struct CalendarSyncState: Codable {
             }
             if let existing=e {
                 let title=(todo.done ? "✓ ":"")+todo.title
-                if existing.title != title { existing.title=title;try store.save(existing,span:.thisEvent,commit:true) }
+                let notes="来源：\(todo.source)"+(todo.due.map{"\n截止："+$0} ?? "")+"\n由毛毛待办同步"
+                if existing.title != title || existing.notes != notes {existing.title=title;existing.notes=notes;try store.save(existing,span:.thisEvent,commit:true)}
                 if let identifier=existing.eventIdentifier { state.links[todo.id]=CalendarLink(eventID:identifier,day:day,calendarID:existing.calendar.calendarIdentifier);try persist() }
                 continue
             }
@@ -120,7 +121,7 @@ struct CalendarSyncState: Codable {
         guard !calendarSyncing, calendarBridge.authorized else { return }
         calendarSyncing=true; defer { calendarSyncing=false }
         do {
-            let result=try calendarBridge.sync(todos)
+            let result=todoEdits.applying(to:try calendarBridge.sync(todos))
             if result != todos { todos=result; save() }
             lastCalendarSync=Date();calendarStatus="日历已同步"
         } catch { calendarStatus="日历同步失败："+error.localizedDescription }
@@ -128,6 +129,42 @@ struct CalendarSyncState: Codable {
     @Published var page = "首页"
     @Published var todos: [Todo] = []
     @Published var draft = ""
+    @Published var showTaskHistory=false
+    @Published var deletedTodo:Todo?
+    private var todoEdits=TodoEdits()
+    var displayedTodos:[Todo] {
+        showTaskHistory ? todos.sorted{($0.createdAt ?? "")>($1.createdAt ?? "")}:visibleTodos
+    }
+    func editTodo(_ id:String) {
+        guard let todo=todos.first(where:{$0.id==id}) else{return}
+        let alert=NSAlert();alert.messageText="编辑任务"
+        alert.informativeText=todo.calendarSourceID == nil ? "保存后保留原来的完成状态。":"修改只影响毛毛中的显示，原日历日程保留。"
+        let stack=NSStackView();stack.orientation = .vertical;stack.alignment = .leading;stack.spacing=6
+        let title=NSTextField(string:todo.title),due=NSTextField(string:todo.due ?? "")
+        for (label,field) in [("任务内容",title),("截止说明（可留空）",due)] {
+            stack.addArrangedSubview(NSTextField(labelWithString:label));field.frame.size=NSSize(width:340,height:25);stack.addArrangedSubview(field)
+        }
+        stack.frame=NSRect(x:0,y:0,width:340,height:110);alert.accessoryView=stack
+        alert.addButton(withTitle:"保存");alert.addButton(withTitle:"取消")
+        guard alert.runModal() == .alertFirstButtonReturn else{return}
+        let value=title.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !value.isEmpty else{storageError="任务内容不能为空";return}
+        let deadline=due.stringValue.trimmingCharacters(in:.whitespacesAndNewlines)
+        todoEdits.edit(id,title:value,due:deadline.isEmpty ? nil:deadline);save()
+    }
+    func deleteTodo(_ id:String) {
+        guard let todo=todos.first(where:{$0.id==id}) else{return}
+        let alert=NSAlert();alert.messageText="删除这条任务？";alert.informativeText=todo.title+"\n\n只从毛毛中移除，原邮件和日历日程保留。删除后可以撤销。"
+        alert.addButton(withTitle:"取消");alert.addButton(withTitle:"删除")
+        guard alert.runModal() == .alertSecondButtonReturn else{return}
+        deletedTodo=todo;todoEdits.remove(id);save()
+    }
+    func undoDeleteTodo() {
+        guard let todo=deletedTodo else{return}
+        todoEdits.restore(todo.id)
+        if !todos.contains(where:{$0.id==todo.id}) {todos.append(todo)}
+        deletedTodo=nil;save()
+    }
     @Published var taskName = "暂无运行任务"
     @Published var codexTasks: [CodexTask] = []
     private let taskMonitor=CodexTaskMonitor()
@@ -160,6 +197,12 @@ struct CalendarSyncState: Codable {
         guard let url=WebMailLink.validated(item.url) else {mailOpenError="原文链接暂不可用，等待后续更新。";return}
         mailOpenError=""
         ChromeMailOpener.open(url) { [weak self] error in self?.mailOpenError=error ?? "" }
+    }
+    @Published var manualMailState=ManualMailState.idle
+    private lazy var manualMailRefresh=ManualMailRefresh(directory:dataDir)
+    func refreshMailManually() {
+        guard !layout.editing else{return}
+        dismissMailNotice();manualMailRefresh.request()
     }
     @Published var mail: Brief?
     @Published var weather: WeatherBrief?
@@ -217,13 +260,13 @@ struct CalendarSyncState: Codable {
         let now=Date(),day=Self.dayKey()
         guard LocalDailyPolicy.calendar.component(.hour,from:now)>=18,UserDefaults.standard.string(forKey:"localMailReminderDay") != day else{return}
         UserDefaults.standard.set(day,forKey:"localMailReminderDay")
-        if mail?.updatedAt.hasPrefix(day) == true { speak("晚安前来看看信吧～今天的邮箱汇总已经在这里啦！",page:"邮箱汇总") }
+        if mail?.status != "read_failed",mail?.status != "partial",(mail?.windowEnd.map { $0.hasPrefix(day) } ?? mail?.updatedAt.hasPrefix(day)) == true { speak("晚安前来看看信吧～今天的邮箱汇总已经在这里啦！",page:"邮箱汇总") }
         else { speak("18点啦，到整理信件的时间了～汇总准备好后，毛毛再来叫你。",page:"邮箱汇总") }
     }
     private let localWeatherReader=LocalWeatherReader()
     @Published var localNoonPrompt=false
     @Published var localWeatherStatus=""
-    private var readingWeather=false
+    @Published var readingWeather=false
     func scheduleNoon() {
         noonTimer?.invalidate()
         let delay=max(1,LocalDailyPolicy.nextNoon(Date()).timeIntervalSinceNow)
@@ -236,29 +279,30 @@ struct CalendarSyncState: Codable {
             LocalWeatherReader.requestPermission()
             localWeatherStatus="请在辅助功能中允许毛毛"
             if let url=URL(string:"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") { NSWorkspace.shared.open(url) }
-        } else { runLocalNoon() }
+        } else { runLocalNoon(forceWeather:true) }
     }
-    func runLocalNoon() {
+    func runLocalNoon(forceWeather:Bool=false) {
         let now=Date(),day=Self.dayKey()
         if LocalDailyPolicy.isDue(now,lastDay:UserDefaults.standard.string(forKey:"localNoonReminderDay")) {
             UserDefaults.standard.set(day,forKey:"localNoonReminderDay")
             speak("午安呀，今天想完成什么？来写下今天的计划吧～",page:"今日任务")
         }
-        guard LocalDailyPolicy.isDue(now,lastDay:UserDefaults.standard.string(forKey:"localWeatherAttemptDay")),!readingWeather else{return}
+        guard !readingWeather,forceWeather || LocalDailyPolicy.isDue(now,lastDay:UserDefaults.standard.string(forKey:"localWeatherAttemptDay")) else{return}
         guard LocalWeatherReader.authorized else{localWeatherStatus="开启本机天气读取";return}
-        UserDefaults.standard.set(day,forKey:"localWeatherAttemptDay");readingWeather=true
+        UserDefaults.standard.set(day,forKey:"localWeatherAttemptDay");readingWeather=true;localWeatherStatus="正在读取本机天气…"
         localWeatherReader.readToday { [weak self] result in
             Task { @MainActor in
                 guard let self else{return};self.readingWeather=false
                 switch result {
                 case .success(let reading):
+                    UserDefaults.standard.set(Self.dayKey(),forKey:"localWeatherSuccessDay")
                     let stamp=Self.formatter("yyyy-MM-dd HH:mm").string(from:Date())+" · 本机天气"
                     let range="\(reading.minimum)–\(reading.maximum)°C"
                     let summary=reading.city+" · "+range+(reading.condition.isEmpty ? "":" · "+reading.condition)
                     let w=WeatherBrief(minimum:reading.minimum,maximum:reading.maximum,summary:summary,advice:reading.advice,updatedAt:stamp,observation:"本机天气："+summary,clothing:reading.advice,umbrella:reading.condition.contains("雨") ? "有雨，建议带伞。":"未读取降雨概率，出门前可按需要备伞。",sunscreen:"未读取紫外线指数，白天外出可做日常防晒。")
                     if let data=try? JSONEncoder().encode(w) { try? data.write(to:dataDir.appendingPathComponent("weather.json"),options:.atomic) }
-                    self.weather=w;self.lastWeatherData=try? Data(contentsOf:dataDir.appendingPathComponent("weather.json"));self.localWeatherStatus="";self.speak("午安！"+summary+"。"+reading.advice+" 今天想做什么？毛毛帮你记下来～",page:"今日任务")
-                case .failure(let error):self.localWeatherStatus=error.localizedDescription
+                    self.weather=w;self.lastWeatherData=try? Data(contentsOf:dataDir.appendingPathComponent("weather.json"));self.localWeatherStatus="";if !forceWeather {self.speak("午安！"+summary+"。"+reading.advice+" 今天想做什么？毛毛帮你记下来～",page:"今日任务")}
+                case .failure(let error):self.localWeatherStatus=error.localizedDescription+"；可点击重试";self.speak("今天的天气还没有更新，打开天气后可点击重试。",page:"首页")
                 }
             }
         }
@@ -271,7 +315,7 @@ struct CalendarSyncState: Codable {
         taskWatcher=FileChangeWatcher(paths:[codex],accept:{ path in
             path.hasPrefix(codex+"/sessions/") || path == codex+"/sessions" || path == codex+"/state_5.sqlite" || path == codex+"/state_5.sqlite-wal"
         },onChange:{ [weak self] in self?.refreshTasks() })
-        let watched=Set(["mail.json","weather.json","reminder.json","daily-message.json"])
+        let watched=Set(["mail.json","weather.json","reminder.json","daily-message.json","mail-refresh.json"])
         dataWatcher=FileChangeWatcher(paths:[dataDir.path],accept:{ watched.contains(URL(fileURLWithPath:$0).lastPathComponent) },onChange:{ [weak self] in self?.poll() })
     }
     func scheduleMidnight() {
@@ -284,7 +328,8 @@ struct CalendarSyncState: Codable {
     }
     init() {
         try? FileManager.default.createDirectory(at: dataDir, withIntermediateDirectories: true, attributes:[.posixPermissions:0o700])
-        todos = read([Todo].self, "todos.json") ?? []
+        todoEdits = read(TodoEdits.self,"todo-edits.json") ?? TodoEdits()
+        todos = todoEdits.applying(to:read([Todo].self, "todos.json") ?? [])
         for i in todos.indices {
             if todos[i].createdAt == nil { todos[i].createdAt=Self.dayKey() }
             if todos[i].done && todos[i].completedAt == nil { todos[i].completedAt=todos[i].createdAt }
@@ -293,6 +338,8 @@ struct CalendarSyncState: Codable {
         NotificationCenter.default.addObserver(forName:.EKEventStoreChanged,object:nil,queue:.main) { [weak self] _ in
             Task { @MainActor in self?.syncCalendar() }
         }
+        manualMailRefresh.onChange={ [weak self] state in self?.manualMailState=state }
+        manualMailRefresh.reload();manualMailState=manualMailRefresh.state
         startWatching()
         poll();refreshTasks();scheduleMidnight();scheduleNoon();runLocalNoon();scheduleEvening();remindEvening()
         NotificationCenter.default.addObserver(forName:NSApplication.didBecomeActiveNotification,object:nil,queue:.main) { [weak self] _ in
@@ -301,7 +348,7 @@ struct CalendarSyncState: Codable {
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in Task { @MainActor in self?.bubble = "睡醒啦，我帮你看看有没有新消息～"; self?.poll();self?.refreshTasks();self?.scheduleMidnight();self?.scheduleNoon();self?.runLocalNoon();self?.scheduleEvening();self?.remindEvening() } }
     }
     func read<T: Decodable>(_ t: T.Type, _ name: String) -> T? { guard let d = try? Data(contentsOf: dataDir.appendingPathComponent(name)) else { return nil }; return try? JSONDecoder().decode(t, from:d) }
-    func save() { do { let d = try JSONEncoder().encode(todos); try d.write(to: dataDir.appendingPathComponent("todos.json"), options: .atomic); storageError = ""; Task { @MainActor [weak self] in self?.syncCalendar() } } catch { storageError = "清单保存失败：\(error.localizedDescription)" } }
+    func save() { do { todos=todoEdits.applying(to:todos);try JSONEncoder().encode(todoEdits).write(to:dataDir.appendingPathComponent("todo-edits.json"),options:.atomic); let d = try JSONEncoder().encode(todos); try d.write(to: dataDir.appendingPathComponent("todos.json"), options: .atomic); storageError = ""; Task { @MainActor [weak self] in self?.syncCalendar() } } catch { storageError = "清单保存失败：\(error.localizedDescription)" } }
     func add() { let lines = draft.split(separator:"\n").map { String($0).trimmingCharacters(in:.whitespacesAndNewlines) }.filter { !$0.isEmpty }; for line in lines where !todos.contains(where:{$0.title == line && !$0.done}) { todos.append(Todo(id:UUID().uuidString,title:line,done:false,source:"自己添加",createdAt:Self.dayKey())) }; draft = ""; save() }
     func toggle(_ id: String) {
         guard let i=todos.firstIndex(where:{$0.id == id}) else { return }
@@ -343,6 +390,7 @@ struct CalendarSyncState: Codable {
         }
     }
     func poll() {
+        manualMailRefresh.reload()
         let day=Self.dayKey();if taskDay != day { taskDay=day }
         updateDailyMessage()
         if Date().timeIntervalSince(lastCalendarSync) > 60 { syncCalendar() }
@@ -353,7 +401,9 @@ struct CalendarSyncState: Codable {
             for var t in b.tasks ?? [] where !todos.contains(where:{$0.id == t.id}) { t.createdAt=t.createdAt ?? Self.dayKey(); todos.append(t) }
             save();mailOpenError=""
             if loadedBriefs {
-                if b.status == "login_required" {notifyMail("请在 Chrome 中完成 CityU 邮箱登录或验证，再等待下次更新。")}
+                if b.status == "partial" {notifyMail("邮件已部分补齐，暂未读取的正文已标注。 ")}
+                else if b.status == "read_failed" {notifyMail("邮箱暂未更新，请在 Chrome 检查页面，旧汇总已保留。")}
+                else if b.status == "login_required" {notifyMail("请在 Chrome 中完成邮箱登录或验证，再等待下次更新。")}
                 else if !b.updatedAt.isEmpty {notifyMail("信封到啦！邮箱汇总已整理好，点这里看看吧～")}
             }
         }
@@ -425,21 +475,37 @@ struct PetView: View {
     @ViewBuilder var content: some View {
         switch m.page {
         case "今日任务":
-            Text(String(m.taskDay.suffix(5)).replacingOccurrences(of:"-",with:"/") + " · ✅ \(m.visibleTodos.filter{$0.done}.count)/\(m.visibleTodos.count) 已完成").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text(m.showTaskHistory ? "历史任务":String(m.taskDay.suffix(5)).replacingOccurrences(of:"-",with:"/") + " · ✅ \(m.visibleTodos.filter{$0.done}.count)/\(m.visibleTodos.count) 已完成").font(.caption).foregroundStyle(.secondary)
+                Spacer()
+                Button(m.showTaskHistory ? "返回今天":"历史任务") {m.showTaskHistory.toggle()}.font(.caption2).buttonStyle(.plain)
+            }
             ScrollView {
                 VStack(alignment:.leading,spacing:10) {
-                    ForEach(m.visibleTodos) { t in
+                    ForEach(m.displayedTodos) { t in
                         HStack(alignment:.top,spacing:8) {
                             Button { m.toggle(t.id) } label:{ Image(systemName:t.done ? "checkmark.square.fill":"square").foregroundStyle(Color(red:0.45,green:0.56,blue:0.40)) }.buttonStyle(.plain)
                             VStack(alignment:.leading,spacing:3) {
                                 Text(t.title).font(.system(size:13)).strikethrough(t.done).foregroundStyle(t.done ? .secondary:.primary)
                                 if let due=t.due { Text(due).font(.caption2).foregroundStyle(.secondary) }
-                            }
+                                if m.showTaskHistory,let day=t.createdAt {Text(String(day.prefix(10))).font(.system(size:9)).foregroundStyle(.secondary)}
+                            }.frame(maxWidth:.infinity,alignment:.leading)
+                            Menu {
+                                Button("编辑") {m.editTodo(t.id)}
+                                Button("删除",role:.destructive) {m.deleteTodo(t.id)}
+                            } label: {Image(systemName:"ellipsis").font(.system(size:11))}
+                                .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("管理任务："+t.title)
+                        }.contextMenu {
+                            Button("编辑") {m.editTodo(t.id)}
+                            Button("删除",role:.destructive) {m.deleteTodo(t.id)}
                         }
                     }
-                    if m.visibleTodos.isEmpty { Text("🌱 今天想做些什么？").font(.subheadline).foregroundStyle(.secondary) }
+                    if m.displayedTodos.isEmpty { Text("🌱 今天想做些什么？").font(.subheadline).foregroundStyle(.secondary) }
                 }.frame(maxWidth:.infinity,alignment:.leading)
             }.frame(maxHeight:190)
+            if m.deletedTodo != nil {
+                HStack {Text("任务已删除").font(.caption2).foregroundStyle(.secondary);Button("撤销") {m.undoDeleteTodo()}.font(.caption2).buttonStyle(.plain);Spacer()}
+            }
             HStack(spacing:6) {
                 TextField("添加待办",text:$m.draft).textFieldStyle(.roundedBorder).onSubmit { m.add() }
                 Button { m.add() } label:{ Image(systemName:"plus") }.buttonStyle(.bordered).accessibilityLabel("添加待办")
@@ -448,9 +514,18 @@ struct PetView: View {
                 Label(m.calendarStatus,systemImage:"calendar").font(.caption2)
             }.buttonStyle(.plain).foregroundStyle(.secondary)
         case "邮箱汇总":
+            HStack {
+                Text(m.manualMailState.busy ? "正在更新…":"手动更新").font(.caption2).foregroundStyle(.secondary)
+                Spacer()
+                RefreshControl(busy:m.manualMailState.busy,label:"手动更新邮箱汇总",action:{m.refreshMailManually()})
+            }
+            if !m.manualMailState.message.isEmpty {Text(m.manualMailState.message).font(.caption2).foregroundStyle(.secondary)}
             if let b=m.mail {
-                Text(b.updatedAt.replacingOccurrences(of:"",with:"")).font(.caption2).foregroundStyle(.secondary)
+                Text(b.updatedAt).font(.caption2).foregroundStyle(.secondary)
                 if b.title.contains("验收") {Text(b.title).font(.caption2).foregroundStyle(.secondary)}
+                if !b.updatedAt.hasPrefix(Model.dayKey()) {Text("上次更新："+String(b.updatedAt.prefix(16))).font(.caption2).foregroundStyle(.orange)}
+                if b.status == "partial" {Text("部分正文未读取，详情已在对应摘要中标注。").font(.caption).foregroundStyle(.orange)}
+                if b.status == "read_failed" {Text("本次读取未完成，以下为上次汇总。").font(.caption).foregroundStyle(.orange)}
                 if b.status == "login_required" {Text("请在 Chrome 中完成邮箱登录或验证。").font(.caption).foregroundStyle(.orange)}
                 ScrollView {
                     if let messages=b.messages,!messages.isEmpty {
@@ -496,7 +571,11 @@ struct PetView: View {
             }
         default:
             VStack(alignment:.leading,spacing:5) {
-                Text(m.homeWeather).font(.system(size:13,weight:.medium)).fixedSize(horizontal:false,vertical:true)
+                HStack(alignment:.top,spacing:6) {
+                    Text(m.homeWeather).font(.system(size:13,weight:.medium)).fixedSize(horizontal:false,vertical:true)
+                    Spacer(minLength:0)
+                    RefreshControl(busy:m.readingWeather,label:"手动更新天气",action:{m.enableLocalWeather()})
+                }
                 Text(m.homeClothing).font(.system(size:12)).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
                 if let stamp=m.weatherStamp { Text(stamp).font(.system(size:10)).foregroundStyle(.secondary) }
             }
@@ -596,9 +675,10 @@ final class PetPanel: NSPanel { override var canBecomeKey:Bool {true}; override 
         debugController=LayoutDebugController(store:model.layout)
         panel.orderFrontRegardless()
         item=NSStatusBar.system.statusItem(withLength:NSStatusItem.variableLength); item.button?.title="毛毛"
-        let menu=NSMenu();menu.addItem(withTitle:"使用设置…",action:#selector(settings),keyEquivalent:"");menu.addItem(withTitle:"显示毛毛",action:#selector(show),keyEquivalent:"");menu.addItem(withTitle:"隐藏毛毛",action:#selector(hide),keyEquivalent:"");menu.addItem(.separator());let developer=NSMenu(title:"开发");developer.addItem(withTitle:"布局调试…",action:#selector(debugLayout),keyEquivalent:"").target=self;let devItem=NSMenuItem(title:"开发",action:nil,keyEquivalent:"");devItem.submenu=developer;menu.addItem(devItem);menu.addItem(.separator());menu.addItem(withTitle:"退出毛毛",action:#selector(quit),keyEquivalent:"q"); for i in menu.items {i.target=self};item.menu=menu
+        let menu=NSMenu();menu.addItem(withTitle:"使用设置…",action:#selector(settings),keyEquivalent:"");menu.addItem(withTitle:"重新读取本机天气",action:#selector(retryWeather),keyEquivalent:"");menu.addItem(withTitle:"显示毛毛",action:#selector(show),keyEquivalent:"");menu.addItem(withTitle:"隐藏毛毛",action:#selector(hide),keyEquivalent:"");menu.addItem(.separator());let developer=NSMenu(title:"开发");developer.addItem(withTitle:"布局调试…",action:#selector(debugLayout),keyEquivalent:"").target=self;let devItem=NSMenuItem(title:"开发",action:nil,keyEquivalent:"");devItem.submenu=developer;menu.addItem(devItem);menu.addItem(.separator());menu.addItem(withTitle:"退出毛毛",action:#selector(quit),keyEquivalent:"q"); for i in menu.items {i.target=self};item.menu=menu
     }
     @objc func settings(){PublicSettings.configure()}
+    @objc func retryWeather(){model.runLocalNoon(forceWeather:true)}
     @objc func debugLayout(){debugController.show()}
     @objc func show(){panel.orderFrontRegardless()}; @objc func hide(){panel.orderOut(nil)}; @objc func quit(){NSApp.terminate(nil)}
 }
